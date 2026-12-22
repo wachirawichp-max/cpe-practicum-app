@@ -1,31 +1,63 @@
+require('dotenv').config();
 const express = require('express');
+const mysql = require('mysql2/promise');
+const path = require('path');
+
 const app = express();
-const PORT = 3000;
+const PORT = process.env.PORT || 3000;
 
-// Middleware สำหรับอ่านข้อมูล JSON จาก Request Body
 app.use(express.json());
+app.use(express.static(path.join(__dirname, 'public')));
 
-// ข้อมูลจำลองในหน่วยความจำ
-let tasks = [
-    { id: 1, title: 'Setup Git Repository', completed: true },
-    { id: 2, title: 'Build Express REST API', completed: false }
-];
+// สร้าง Connection Pool สำหรับเชื่อมต่อ MySQL
+const pool = mysql.createPool({
+    host: process.env.DB_HOST,
+    port: process.env.DB_PORT,
+    user: process.env.DB_USER,
+    password: process.env.DB_PASSWORD,
+    database: process.env.DB_NAME,
+    waitForConnections: true,
+    connectionLimit: 10,
+    allowPublicKeyRetrieval: true
+});
 
-// 1. Health Check Endpoint
+// สร้างตาราง tasks อัตโนมัติหากยังไม่มี
+async function initDB() {
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS tasks (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            title VARCHAR(255) NOT NULL,
+            completed BOOLEAN DEFAULT FALSE,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    `);
+
+    console.log('Database initialized successfully');
+}
+
+// ตรวจสอบสถานะ API
 app.get('/api/health', (req, res) => {
     res.json({
         status: 'OK',
-        student_id: 'ใส่รหัสนิสิตของตนเอง'
+        student_id: process.env.STUDENT_ID
     });
 });
 
-// 2. ดึงรายการงานทั้งหมด (GET)
-app.get('/api/tasks', (req, res) => {
-    res.json(tasks);
+// 1. READ: ดึงรายการงานทั้งหมด
+app.get('/api/tasks', async (req, res) => {
+    try {
+        const [rows] = await pool.query(
+            'SELECT * FROM tasks ORDER BY id DESC'
+        );
+
+        res.json(rows);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
 });
 
-// 3. เพิ่มรายการงานใหม่ (POST)
-app.post('/api/tasks', (req, res) => {
+// 2. CREATE: เพิ่มรายการงานใหม่
+app.post('/api/tasks', async (req, res) => {
     const { title } = req.body;
 
     if (!title) {
@@ -34,36 +66,74 @@ app.post('/api/tasks', (req, res) => {
         });
     }
 
-    const newTask = {
-        id: tasks.length > 0 ? tasks[tasks.length - 1].id + 1 : 1,
-        title,
-        completed: false
-    };
+    try {
+        const [result] = await pool.query(
+            'INSERT INTO tasks (title) VALUES (?)',
+            [title]
+        );
 
-    tasks.push(newTask);
-    res.status(201).json(newTask);
-});
-
-// 4. ลบรายการงานตาม ID (DELETE)
-app.delete('/api/tasks/:id', (req, res) => {
-    const id = parseInt(req.params.id);
-    const index = tasks.findIndex(t => t.id === id);
-
-    if (index === -1) {
-        return res.status(404).json({
-            error: 'Task not found'
+        res.status(201).json({
+            id: result.insertId,
+            title,
+            completed: 0
         });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
     }
+});
 
-    const deleted = tasks.splice(index, 1);
+// 3. UPDATE: สลับสถานะงานเสร็จสิ้น
+app.patch('/api/tasks/:id', async (req, res) => {
+    try {
+        const [result] = await pool.query(
+            'UPDATE tasks SET completed = NOT completed WHERE id = ?',
+            [req.params.id]
+        );
 
-    res.json({
-        message: 'Deleted successfully',
-        task: deleted[0]
+        if (result.affectedRows === 0) {
+            return res.status(404).json({
+                error: 'Task not found'
+            });
+        }
+
+        res.json({ message: 'Task updated' });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// 4. DELETE: ลบรายการงาน
+app.delete('/api/tasks/:id', async (req, res) => {
+    try {
+        const [result] = await pool.query(
+            'DELETE FROM tasks WHERE id = ?',
+            [req.params.id]
+        );
+
+        if (result.affectedRows === 0) {
+            return res.status(404).json({
+                error: 'Task not found'
+            });
+        }
+
+        res.json({ message: 'Task deleted' });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// เริ่มต้นฐานข้อมูลและเปิด Server
+initDB()
+    .then(() => {
+        app.listen(PORT, () => {
+            console.log(
+                `Server running at http://localhost:${PORT}`
+            );
+        });
+    })
+    .catch(err => {
+        console.error(
+            'Database connection failed:',
+            err.message
+        );
     });
-});
-
-// เริ่มต้น Server
-app.listen(PORT, () => {
-    console.log(`Server running at http://localhost:${PORT}`);
-});
